@@ -1,5 +1,6 @@
 /*
   Sistema de alerta temprana para inundaciones — firmware del prototipo (ESP32)
+  Versión ajustada al prototipo a escala (recipiente transparente + jeringa).
 
   - Mide la distancia al agua con un HC-SR04 (mediana de 5 muestras).
   - Calcula nivel y velocidad de subida, y decide verde / amarillo / rojo
@@ -31,12 +32,21 @@ const int PIN_BUZZER       = 14;   // zumbador activo
 
 // ------------------ Calibración y umbrales ------------------
 // Deben coincidir con los de la página de Ajustes (el servidor usa los suyos).
-const float ALTURA_SENSOR_CM    = 100.0;  // distancia del sensor al fondo, con el cauce seco
-const float NIVEL_AMARILLO_CM   = 20.0;
-const float NIVEL_ROJO_CM       = 40.0;
-const float VEL_AMARILLO_CM_MIN = 2.0;
-const float VEL_ROJO_CM_MIN     = 5.0;
-const bool  BUZZER_ACTIVO       = true;
+
+// Distancia del sensor al fondo del recipiente VACÍO.
+// Calíbrala: recipiente vacío, sensor fijo, mira "dist=" en el Monitor Serie
+// (115200) y pon ese valor aquí. Si mueves el sensor, recalibra.
+const float ALTURA_SENSOR_CM    = 24.0;
+
+const float NIVEL_AMARILLO_CM   = 6.0;
+const float NIVEL_ROJO_CM       = 10.0;
+const float VEL_AMARILLO_CM_MIN = 1.0;
+const float VEL_ROJO_CM_MIN     = 2.0;
+const bool  BUZZER_ACTIVO       = true;   // pon false si no conectas el buzzer
+
+// Histéresis: evita que el semáforo parpadee cerca de un umbral.
+const float HISTERESIS_CM       = 1.0;    // para bajar, el nivel debe estar 1 cm bajo el umbral
+const int   LECTURAS_PARA_BAJAR = 3;      // y mantenerse así 3 mediciones seguidas (~30 s)
 
 // ------------------------- Tiempos -------------------------
 const unsigned long INTERVALO_MEDICION_MS      = 10000UL;  // mide cada 10 s
@@ -55,6 +65,8 @@ int histN = 0;
 int histPos = 0;
 
 int fallosSeguidos = 0;
+int bajadasSeguidas = 0;
+float ultimoNivel = 0;               // último nivel válido (cm)
 unsigned long ultimaMedicion = 0;
 unsigned long ultimoEnvio = 0;
 bool primeraVez = true;
@@ -109,10 +121,35 @@ void guardarMuestra(float nivel) {
   if (histN < N_HIST) histN++;
 }
 
-Estado decidirEstado(float nivel, float vel) {
+// Clasificación pura, sin histéresis.
+Estado clasificar(float nivel, float vel) {
   if (nivel >= NIVEL_ROJO_CM || vel >= VEL_ROJO_CM_MIN) return ROJO;
   if (nivel >= NIVEL_AMARILLO_CM || vel >= VEL_AMARILLO_CM_MIN) return AMARILLO;
   return VERDE;
+}
+
+// Sube al instante; baja solo con margen de histéresis y varias lecturas seguidas.
+Estado decidirEstado(float nivel, float vel) {
+  Estado crudo = clasificar(nivel, vel);
+
+  // Viniendo de un error de sensor no hay estado previo que proteger.
+  if (estadoActual == ERROR_SENSOR) { bajadasSeguidas = 0; return crudo; }
+
+  // Igual o más grave que el estado actual: se aplica de inmediato.
+  if (crudo >= estadoActual) { bajadasSeguidas = 0; return crudo; }
+
+  // Quiere bajar. ¿Sigue pegado al umbral? Entonces se mantiene el estado.
+  if (clasificar(nivel + HISTERESIS_CM, vel) >= estadoActual) {
+    bajadasSeguidas = 0;
+    return estadoActual;
+  }
+
+  // Está claramente por debajo: exige varias lecturas seguidas para bajar.
+  if (++bajadasSeguidas >= LECTURAS_PARA_BAJAR) {
+    bajadasSeguidas = 0;
+    return crudo;
+  }
+  return estadoActual;
 }
 
 // ===================== Salidas =====================
@@ -188,6 +225,7 @@ void setup() {
   pinMode(PIN_LED_AMARILLO, OUTPUT);
   pinMode(PIN_LED_ROJO, OUTPUT);
   pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
   pruebaDeLuces();
 
   WiFi.mode(WIFI_STA);
@@ -206,14 +244,20 @@ void loop() {
     float distancia = medirDistanciaCm();
 
     if (isnan(distancia)) {
-      if (++fallosSeguidos >= 3) estadoActual = ERROR_SENSOR;
       Serial.println("Medicion invalida");
+      if (++fallosSeguidos >= 3) {
+        // Si el nivel ya era alto, lo más probable es que el agua esté pegada
+        // al sensor (zona ciega del HC-SR04): mantener ROJO, no mostrar error.
+        estadoActual = (ultimoNivel >= NIVEL_AMARILLO_CM) ? ROJO : ERROR_SENSOR;
+        bajadasSeguidas = 0;
+      }
     } else {
       fallosSeguidos = 0;
       float nivel = ALTURA_SENSOR_CM - distancia;
       if (nivel < 0) nivel = 0;
       float vel = calcularVelocidad(nivel);
       guardarMuestra(nivel);
+      ultimoNivel = nivel;
       estadoActual = decidirEstado(nivel, vel);
       Serial.printf("dist=%.1f cm  nivel=%.1f cm  vel=%.2f cm/min  estado=%d\n",
                     distancia, nivel, vel, (int)estadoActual);
@@ -221,6 +265,7 @@ void loop() {
       unsigned long intervalo = (estadoActual == VERDE) ? INTERVALO_ENVIO_NORMAL_MS
                                                          : INTERVALO_ENVIO_ALERTA_MS;
       if (primeraVez || ahora - ultimoEnvio >= intervalo) {
+        digitalWrite(PIN_BUZZER, LOW);   // el envío bloquea hasta ~5 s: no dejar el buzzer fijo
         if (enviarLectura(distancia)) ultimoEnvio = millis();
       }
     }
