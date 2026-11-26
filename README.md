@@ -102,3 +102,20 @@ Valores iniciales: 20 / 40 cm y 2 / 5 cm/min (editables en **Ajustes**). Esta re
 - El sensor no compensa temperatura (error del orden de 0.17 % por °C).
 - El modo de bajo consumo del ESP32 y la alimentación solar quedan como mejora futura.
 - Los datos meteorológicos son de [Open-Meteo.com](https://open-meteo.com/) (uso no comercial, con atribución).
+
+## Interfaces
+<img width="959" height="539" alt="image" src="https://github.com/user-attachments/assets/08d42a91-f00a-4f84-b1e2-de60c5b95286" />
+
+<img width="959" height="539" alt="image" src="https://github.com/user-attachments/assets/e995c6f1-8bbc-4312-bb36-5647d56af99c" />
+
+<img width="959" height="539" alt="image" src="https://github.com/user-attachments/assets/6fa0e4aa-b67d-46f0-8137-9ed58d416f6a" />
+
+<img width="959" height="539" alt="image" src="https://github.com/user-attachments/assets/67559ec2-dcd3-43b5-895e-75e967a959c3" />
+
+<img width="959" height="539" alt="image" src="https://github.com/user-attachments/assets/a4e09fd2-e21e-4273-aa92-cf90e6c5e325" />
+
+<img width="959" height="539" alt="image" src="https://github.com/user-attachments/assets/dc8c5560-ec32-4cc7-97c2-9745b22f1a70" />
+
+
+
+
