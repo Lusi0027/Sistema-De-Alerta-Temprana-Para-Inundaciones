@@ -5,8 +5,9 @@
   - Mide la distancia al agua con un HC-SR04 (mediana de 5 muestras).
   - Calcula nivel y velocidad de subida, y decide verde / amarillo / rojo
     LOCALMENTE: el semáforo funciona aunque no haya WiFi ni internet.
-  - Envía cada lectura a Supabase con el token del dispositivo.
-    El servidor valida el token y recalcula el estado con los umbrales
+  - Envía cada lectura a Supabase desde una tarea aparte, para que el envío
+    (que tarda varios segundos) nunca congele los LED ni el buzzer.
+  - El servidor valida el token y recalcula el estado con los umbrales
     guardados en la base de datos.
 
   Antes de compilar: copia secrets.example.h a secrets.h y llénalo.
@@ -33,10 +34,9 @@ const int PIN_BUZZER       = 14;   // zumbador activo
 // ------------------ Calibración y umbrales ------------------
 // Deben coincidir con los de la página de Ajustes (el servidor usa los suyos).
 
-// Distancia del sensor al fondo del recipiente VACÍO.
-// Calíbrala: recipiente vacío, sensor fijo, mira "dist=" en el Monitor Serie
-// (115200) y pon ese valor aquí. Si mueves el sensor, recalibra.
-const float ALTURA_SENSOR_CM    = 24.0;
+// Distancia del sensor al fondo del recipiente VACÍO (medida: 22.1 cm).
+// Si mueves el sensor, recalibra.
+const float ALTURA_SENSOR_CM    = 22.1;
 
 const float NIVEL_AMARILLO_CM   = 6.0;
 const float NIVEL_ROJO_CM       = 10.0;
@@ -44,25 +44,34 @@ const float VEL_AMARILLO_CM_MIN = 1.0;
 const float VEL_ROJO_CM_MIN     = 2.0;
 const bool  BUZZER_ACTIVO       = true;   // pon false si no conectas el buzzer
 
+// Límites de lectura válida del sensor.
+const float DIST_MIN_CM         = 2.0;    // zona ciega del HC-SR04
+const float MARGEN_FONDO_CM     = 3.0;    // tolerancia por debajo del fondo
+const float DIST_MAX_CM         = ALTURA_SENSOR_CM + MARGEN_FONDO_CM;  // más allá = lectura falsa
+
 // Histéresis: evita que el semáforo parpadee cerca de un umbral.
 const float HISTERESIS_CM       = 1.0;    // para bajar, el nivel debe estar 1 cm bajo el umbral
-const int   LECTURAS_PARA_BAJAR = 3;      // y mantenerse así 3 mediciones seguidas (~30 s)
+const int   LECTURAS_PARA_BAJAR = 15;     // y mantenerse así 15 mediciones seguidas (~15 s)
 
 // ------------------------- Tiempos -------------------------
-const unsigned long INTERVALO_MEDICION_MS      = 10000UL;  // mide cada 10 s
-const unsigned long INTERVALO_ENVIO_NORMAL_MS  = 60000UL;  // en verde, envía cada 60 s
-const unsigned long INTERVALO_ENVIO_ALERTA_MS  = 10000UL;  // en amarillo/rojo, cada 10 s
+const unsigned long INTERVALO_MEDICION_MS      = 1000UL;   // mide cada 1 s
+const unsigned long INTERVALO_HISTORIAL_MS     = 3000UL;   // guarda una muestra de historial cada 3 s
+const unsigned long INTERVALO_ENVIO_NORMAL_MS  = 10000UL;  // en verde, envía cada 10 s
+const unsigned long INTERVALO_ENVIO_ALERTA_MS  = 10000UL;  // en amarillo/rojo, cada 10 s (no bajar de 5 s)
 const unsigned long REINTENTO_WIFI_MS          = 30000UL;
+const unsigned long VENTANA_VEL_MIN_MS         = 60000UL;  // compara contra muestra de hace >= 60 s
+const unsigned long VENTANA_VEL_MAX_MS         = 300000UL; // y de hace <= 5 min
 
 // ------------------------- Estado -------------------------
 enum Estado { VERDE, AMARILLO, ROJO, ERROR_SENSOR };
 Estado estadoActual = VERDE;
 
 struct Muestra { unsigned long t; float nivel; };
-const int N_HIST = 24;               // 24 muestras x 10 s = 4 min de historia
+const int N_HIST = 100;              // 100 muestras x 3 s = 5 min de historia
 Muestra hist[N_HIST];
 int histN = 0;
 int histPos = 0;
+unsigned long ultimaMuestraHist = 0;
 
 int fallosSeguidos = 0;
 int bajadasSeguidas = 0;
@@ -70,6 +79,10 @@ float ultimoNivel = 0;               // último nivel válido (cm)
 unsigned long ultimaMedicion = 0;
 unsigned long ultimoEnvio = 0;
 bool primeraVez = true;
+
+// Comunicación con la tarea de envío (corre en el otro núcleo).
+volatile bool  envioPendiente = false;
+volatile float distanciaPorEnviar = 0;
 
 // ===================== Medición =====================
 float lecturaUnica() {
@@ -84,13 +97,14 @@ float lecturaUnica() {
 }
 
 // Mediana de 5 muestras: descarta lecturas sueltas erróneas (gotas, insectos, rebotes).
+// Solo acepta distancias dentro del rango físico del recipiente.
 float medirDistanciaCm() {
   float v[5];
   int n = 0;
   for (int i = 0; i < 5; i++) {
     float d = lecturaUnica();
-    if (!isnan(d) && d >= 2.0f && d <= 400.0f) v[n++] = d;
-    delay(60);
+    if (!isnan(d) && d >= DIST_MIN_CM && d <= DIST_MAX_CM) v[n++] = d;
+    delay(30);
   }
   if (n < 3) return NAN;
   for (int i = 1; i < n; i++) {            // ordenar (inserción)
@@ -108,7 +122,7 @@ float calcularVelocidad(float nivelActual) {
   for (int k = 1; k <= histN; k++) {
     int idx = (histPos - k + N_HIST) % N_HIST;
     unsigned long edad = ahora - hist[idx].t;
-    if (edad >= 60000UL && edad <= 600000UL) {
+    if (edad >= VENTANA_VEL_MIN_MS && edad <= VENTANA_VEL_MAX_MS) {
       return (nivelActual - hist[idx].nivel) / (edad / 60000.0f);
     }
   }
@@ -216,6 +230,18 @@ bool enviarLectura(float distanciaCm) {
   return codigo >= 200 && codigo < 300;
 }
 
+// Tarea de envío: corre aparte, así el POST nunca bloquea LED ni buzzer.
+void tareaEnvio(void *param) {
+  for (;;) {
+    if (envioPendiente) {
+      float d = distanciaPorEnviar;
+      enviarLectura(d);
+      envioPendiente = false;
+    }
+    vTaskDelay(100 / portTICK_PERIOD_MS);
+  }
+}
+
 // ===================== Arduino =====================
 void setup() {
   Serial.begin(115200);
@@ -233,6 +259,9 @@ void setup() {
   unsigned long inicio = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - inicio < 15000UL) delay(250);
   Serial.println(WiFi.status() == WL_CONNECTED ? "WiFi conectado" : "Sin WiFi: modo local");
+
+  // Tarea de envío en el núcleo 0 (el loop() corre en el núcleo 1).
+  xTaskCreatePinnedToCore(tareaEnvio, "envio", 12288, NULL, 1, NULL, 0);
 }
 
 void loop() {
@@ -244,7 +273,7 @@ void loop() {
     float distancia = medirDistanciaCm();
 
     if (isnan(distancia)) {
-      Serial.println("Medicion invalida");
+      Serial.println("Medicion invalida (fuera de rango o sin eco)");
       if (++fallosSeguidos >= 3) {
         // Si el nivel ya era alto, lo más probable es que el agua esté pegada
         // al sensor (zona ciega del HC-SR04): mantener ROJO, no mostrar error.
@@ -256,17 +285,25 @@ void loop() {
       float nivel = ALTURA_SENSOR_CM - distancia;
       if (nivel < 0) nivel = 0;
       float vel = calcularVelocidad(nivel);
-      guardarMuestra(nivel);
+
+      // El historial se guarda solo cada 3 s, aunque se mida cada 1 s.
+      if (histN == 0 || ahora - ultimaMuestraHist >= INTERVALO_HISTORIAL_MS) {
+        guardarMuestra(nivel);
+        ultimaMuestraHist = ahora;
+      }
+
       ultimoNivel = nivel;
       estadoActual = decidirEstado(nivel, vel);
       Serial.printf("dist=%.1f cm  nivel=%.1f cm  vel=%.2f cm/min  estado=%d\n",
                     distancia, nivel, vel, (int)estadoActual);
 
+      // Pide el envío a la tarea aparte (si la anterior ya terminó).
       unsigned long intervalo = (estadoActual == VERDE) ? INTERVALO_ENVIO_NORMAL_MS
                                                          : INTERVALO_ENVIO_ALERTA_MS;
-      if (primeraVez || ahora - ultimoEnvio >= intervalo) {
-        digitalWrite(PIN_BUZZER, LOW);   // el envío bloquea hasta ~5 s: no dejar el buzzer fijo
-        if (enviarLectura(distancia)) ultimoEnvio = millis();
+      if (!envioPendiente && (primeraVez || ahora - ultimoEnvio >= intervalo)) {
+        distanciaPorEnviar = distancia;
+        envioPendiente = true;
+        ultimoEnvio = ahora;
       }
     }
     primeraVez = false;
