@@ -34,15 +34,25 @@ const int PIN_BUZZER       = 14;   // zumbador activo
 // ------------------ Calibración y umbrales ------------------
 // Deben coincidir con los de la página de Ajustes (el servidor usa los suyos).
 
-// Distancia del sensor al fondo del recipiente VACÍO (medida: 22.1 cm).
-// Si mueves el sensor, recalibra.
-const float ALTURA_SENSOR_CM    = 22.1;
+// Distancia del sensor al fondo del recipiente VACÍO.
+// Calibrada con el propio sensor: marca 20.8 cm (regla: 20.7 cm).
+// Con el recipiente vacío, el Monitor Serie debe mostrar nivel=0.0.
+// Si mueves el sensor, recalibra: con el recipiente vacío, anota el valor
+// estable de "dist" y ponlo aquí.
+const float ALTURA_SENSOR_CM    = 20.8;
 
 const float NIVEL_AMARILLO_CM   = 6.0;
 const float NIVEL_ROJO_CM       = 10.0;
 const float VEL_AMARILLO_CM_MIN = 1.0;
 const float VEL_ROJO_CM_MIN     = 2.0;
 const bool  BUZZER_ACTIVO       = true;   // pon false si no conectas el buzzer
+
+// Modo de prueba: además de cada lectura, muestra en el Monitor Serie el
+// PROMEDIO de las últimas 10 lecturas (con 2 decimales). Sirve para comparar
+// contra la regla sin escoger una lectura a ojo. No afecta las alertas ni el
+// envío a Supabase. Ponlo en false cuando termines las pruebas.
+const bool  MODO_PRUEBA         = true;
+const int   N_PROMEDIO          = 10;     // 10 lecturas = 10 s con medición cada 1 s
 
 // Límites de lectura válida del sensor.
 const float DIST_MIN_CM         = 2.0;    // zona ciega del HC-SR04
@@ -133,6 +143,23 @@ void guardarMuestra(float nivel) {
   hist[histPos] = { millis(), nivel };
   histPos = (histPos + 1) % N_HIST;
   if (histN < N_HIST) histN++;
+}
+
+// ---- Modo de prueba: promedio de las últimas N_PROMEDIO distancias válidas ----
+float ventanaDist[N_PROMEDIO];
+int ventanaN = 0;
+int ventanaPos = 0;
+
+void registrarParaPromedio(float distancia) {
+  ventanaDist[ventanaPos] = distancia;
+  ventanaPos = (ventanaPos + 1) % N_PROMEDIO;
+  if (ventanaN < N_PROMEDIO) ventanaN++;
+}
+
+float promedioDistancia() {
+  float suma = 0;
+  for (int i = 0; i < ventanaN; i++) suma += ventanaDist[i];
+  return suma / ventanaN;
 }
 
 // Clasificación pura, sin histéresis.
@@ -296,6 +323,18 @@ void loop() {
       estadoActual = decidirEstado(nivel, vel);
       Serial.printf("dist=%.1f cm  nivel=%.1f cm  vel=%.2f cm/min  estado=%d\n",
                     distancia, nivel, vel, (int)estadoActual);
+
+      // Modo de prueba: promedio móvil, solo cuando ya hay N_PROMEDIO lecturas.
+      if (MODO_PRUEBA) {
+        registrarParaPromedio(distancia);
+        if (ventanaN == N_PROMEDIO) {
+          float promDist = promedioDistancia();
+          float promNivel = ALTURA_SENSOR_CM - promDist;
+          if (promNivel < 0) promNivel = 0;
+          Serial.printf("   >> PROMEDIO %d: dist=%.2f cm  nivel=%.2f cm\n",
+                        N_PROMEDIO, promDist, promNivel);
+        }
+      }
 
       // Pide el envío a la tarea aparte (si la anterior ya terminó).
       unsigned long intervalo = (estadoActual == VERDE) ? INTERVALO_ENVIO_NORMAL_MS
